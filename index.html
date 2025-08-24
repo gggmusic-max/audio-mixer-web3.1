@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>多轨音频控制器</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@1/css/pico.min.css" />
+  <style>
+    body { padding: 10px; }
+    .controls-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .track { border: 1px solid #ccc; padding: 8px; margin-bottom: 6px; border-radius: 6px; }
+    .modal { display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); justify-content:center; align-items:center; }
+    .modal-content { background:#fff; padding:20px; border-radius:8px; max-width:600px; width:90%; }
+  </style>
+</head>
+<body>
+  <nav class="container-fluid">
+    <ul><li><strong>音频控制器</strong></li></ul>
+    <ul>
+      <li><button id="addTrackBtn">添加轨道</button></li>
+      <li><button id="saveConfigBtn">保存</button></li>
+      <li><button id="loadConfigBtn">加载</button></li>
+      <li><button id="toggleEditBtn">编辑模式</button></li>
+    </ul>
+  </nav>
+
+  <main class="container">
+    <!-- 主控制台 -->
+    <section class="track">
+      <div class="controls-row">
+        <label>主音量<input type="range" id="masterVolume" min="0" max="1" step="0.01" value="1"></label>
+        <button id="globalPlayBtn">全局播放</button>
+        <button id="globalPauseBtn">全局暂停</button>
+        <button id="globalStopBtn">全局停止</button>
+        <button id="recordBtn">录音</button>
+        <button id="fxBtn">FX</button>
+      </div>
+    </section>
+
+    <!-- 轨道容器 -->
+    <div id="trackContainer"></div>
+  </main>
+
+<script>
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const masterGain = audioCtx.createGain();
+masterGain.connect(audioCtx.destination);
+document.getElementById("masterVolume").addEventListener("input", e=>{
+  masterGain.gain.value = e.target.value;
+});
+
+let tracks = [];
+let editMode = true;
+
+// BPM风格间隔时间映射（秒）
+const gapMap = {
+  "4x": 0.25, "3x": 0.33, "2x": 0.5, "1/1": 1, "1/2": 0.5, "1/3": 0.333,
+  "1/4": 0.25, "1/5": 0.2, "1/6": 0.166, "1/8": 0.125, "1/12": 0.083,
+  "1/16": 0.0625, "1/24": 0.041, "1/32": 0.031, "1/40": 0.025,
+  "1/48": 0.021, "1/64": 0.015, "1/80": 0.0125, "1/96": 0.0104,
+  "1/128": 0.0078, "loop": 0
+};
+
+// 添加轨道
+document.getElementById("addTrackBtn").addEventListener("click", ()=>{
+  const id = Date.now();
+  const track = {
+    id,
+    playlist: [],
+    currentIndex: 0,
+    mode: "loop",
+    gap: "1/1",
+    volume:1,
+    pan:0,
+    gainNode: audioCtx.createGain(),
+    panNode: audioCtx.createStereoPanner(),
+    timer: null
+  };
+  track.gainNode.connect(track.panNode).connect(masterGain);
+  tracks.push(track);
+  renderTrack(track);
+});
+
+// 渲染轨道
+function renderTrack(track){
+  const div = document.createElement("div");
+  div.className = "track";
+  div.id = "track-"+track.id;
+  div.innerHTML = `
+    <div class="controls-row">
+      <button onclick="prevTrack(${track.id})">⏮</button>
+      <button onclick="playTrack(${track.id})">▶️</button>
+      <button onclick="pauseTrack(${track.id})">⏸</button>
+      <button onclick="stopTrack(${track.id})">⏹</button>
+      <button onclick="nextTrack(${track.id})">⏭</button>
+      <label>音量<input type="range" min="0" max="1" step="0.01" value="1"
+        onchange="setVolume(${track.id},this.value)"></label>
+      <label>声相<input type="range" min="-1" max="1" step="0.1" value="0"
+        onchange="setPan(${track.id},this.value)"></label>
+      <select onchange="setMode(${track.id},this.value)">
+        <option value="loop">Loop</option>
+        <option value="list">列表</option>
+        <option value="random">随机</option>
+      </select>
+      <select onchange="setGap(${track.id},this.value)">
+        ${Object.keys(gapMap).map(v=>`<option value="${v}">${v}</option>`).join("")}
+      </select>
+      <input type="file" multiple onchange="loadFiles(${track.id},this.files)">
+    </div>`;
+  document.getElementById("trackContainer").appendChild(div);
+}
+
+// 播放逻辑
+function scheduleNext(track){
+  clearTimeout(track.timer);
+  const gapSec = gapMap[track.gap] || 1;
+  if(track.gap==="loop") return; // loop模式立即衔接，不调度
+
+  track.timer = setTimeout(()=>{
+    if(track.mode==="list"){
+      track.currentIndex = (track.currentIndex+1)%track.playlist.length;
+    } else if(track.mode==="random"){
+      track.currentIndex = Math.floor(Math.random()*track.playlist.length);
+    }
+    playBuffer(track);
+    scheduleNext(track);
+  }, gapSec*1000);
+}
+
+async function playBuffer(track){
+  if(track.playlist.length===0) return;
+  const url = track.playlist[track.currentIndex];
+  const response = await fetch(url);
+  const arrayBuffer = await response.arrayBuffer();
+  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+  const source = audioCtx.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(track.gainNode);
+  source.start();
+  source.onended = ()=>{ if(track.mode==="loop"){ playBuffer(track); } };
+}
+
+function playTrack(id){
+  const t=tracks.find(x=>x.id==id);
+  if(!t) return;
+  playBuffer(t);
+  scheduleNext(t);
+}
+function pauseTrack(id){ /* 暂停复杂，留扩展 */ }
+function stopTrack(id){
+  const t=tracks.find(x=>x.id==id);
+  clearTimeout(t.timer);
+}
+function prevTrack(id){
+  const t=tracks.find(x=>x.id==id);
+  if(t.playlist.length>0){ t.currentIndex=(t.currentIndex-1+t.playlist.length)%t.playlist.length; playBuffer(t); }
+}
+function nextTrack(id){
+  const t=tracks.find(x=>x.id==id);
+  if(t.playlist.length>0){ t.currentIndex=(t.currentIndex+1)%t.playlist.length; playBuffer(t); }
+}
+function setVolume(id,v){ const t=tracks.find(x=>x.id==id); t.gainNode.gain.value=v; }
+function setPan(id,v){ const t=tracks.find(x=>x.id==id); t.panNode.pan.value=v; }
+function setMode(id,v){ const t=tracks.find(x=>x.id==id); t.mode=v; }
+function setGap(id,v){ const t=tracks.find(x=>x.id==id); t.gap=v; }
+function loadFiles(id,files){
+  const t=tracks.find(x=>x.id==id);
+  [...files].forEach(f=>{
+    const url=URL.createObjectURL(f);
+    t.playlist.push(url);
+  });
+}
+
+// 全局控制
+document.getElementById("globalPlayBtn").addEventListener("click", ()=>tracks.forEach(t=>playTrack(t.id)));
+document.getElementById("globalPauseBtn").addEventListener("click", ()=>tracks.forEach(t=>pauseTrack(t.id)));
+document.getElementById("globalStopBtn").addEventListener("click", ()=>tracks.forEach(t=>stopTrack(t.id)));
+</script>
+</body>
+</html>
